@@ -85,7 +85,53 @@ pub struct CngSigningKey {
     key: NCryptKey,
     algorithm_group: AlgorithmGroup,
     bits: u32,
+    schemes: &'static [SignatureScheme],
     public_key: Option<Vec<u8>>,
+}
+
+const RSA_SCHEMES: &[SignatureScheme] = &[
+    SignatureScheme::RSA_PKCS1_SHA256,
+    SignatureScheme::RSA_PKCS1_SHA384,
+    SignatureScheme::RSA_PKCS1_SHA512,
+    SignatureScheme::RSA_PSS_SHA256,
+    SignatureScheme::RSA_PSS_SHA384,
+    SignatureScheme::RSA_PSS_SHA512,
+];
+
+fn ecdsa_schemes(curve_name: Option<&str>, algorithm: Option<&str>, bits: u32) -> &'static [SignatureScheme] {
+    const P256: &[SignatureScheme] = &[SignatureScheme::ECDSA_NISTP256_SHA256];
+    const P384: &[SignatureScheme] = &[SignatureScheme::ECDSA_NISTP384_SHA384];
+    const P521: &[SignatureScheme] = &[SignatureScheme::ECDSA_NISTP521_SHA512];
+
+    if let Some(curve) = curve_name.filter(|c| !c.is_empty()) {
+        let is = |names: &[&str]| names.iter().any(|n| curve.eq_ignore_ascii_case(n));
+        return if is(&["nistP256", "secP256r1", "x962P256v1"]) {
+            P256
+        } else if is(&["nistP384", "secP384r1"]) {
+            P384
+        } else if is(&["nistP521", "secP521r1"]) {
+            P521
+        } else {
+            &[]
+        };
+    }
+
+    if let Some(alg) = algorithm {
+        let alg = alg.to_ascii_uppercase();
+        match alg.as_str() {
+            "ECDSA_P256" | "ECDH_P256" => return P256,
+            "ECDSA_P384" | "ECDH_P384" => return P384,
+            "ECDSA_P521" | "ECDH_P521" => return P521,
+            _ => {}
+        }
+    }
+
+    match bits {
+        256 => P256,
+        384 => P384,
+        521 => P521,
+        _ => &[],
+    }
 }
 
 impl CngSigningKey {
@@ -94,10 +140,19 @@ impl CngSigningKey {
         let group = key.algorithm_group()?;
         let bits = key.bits()?;
         let public_key = key.public_key_info().ok();
+        let schemes = match group {
+            AlgorithmGroup::Rsa => RSA_SCHEMES,
+            AlgorithmGroup::Ecdsa | AlgorithmGroup::Ecdh => ecdsa_schemes(
+                key.ecc_curve_name().ok().as_deref(),
+                key.algorithm().ok().as_deref(),
+                bits,
+            ),
+        };
         Ok(Self {
             key,
             algorithm_group: group,
             bits,
+            schemes,
             public_key,
         })
     }
@@ -119,22 +174,7 @@ impl CngSigningKey {
 
     /// Return supported signature schemes
     pub fn supported_schemes(&self) -> &[SignatureScheme] {
-        match self.algorithm_group {
-            AlgorithmGroup::Rsa => &[
-                SignatureScheme::RSA_PKCS1_SHA256,
-                SignatureScheme::RSA_PKCS1_SHA384,
-                SignatureScheme::RSA_PKCS1_SHA512,
-                SignatureScheme::RSA_PSS_SHA256,
-                SignatureScheme::RSA_PSS_SHA384,
-                SignatureScheme::RSA_PSS_SHA512,
-            ],
-            AlgorithmGroup::Ecdsa | AlgorithmGroup::Ecdh => match self.bits {
-                256 => &[SignatureScheme::ECDSA_NISTP256_SHA256],
-                384 => &[SignatureScheme::ECDSA_NISTP384_SHA384],
-                521 => &[SignatureScheme::ECDSA_NISTP521_SHA512],
-                _ => &[],
-            },
-        }
+        self.schemes
     }
 }
 
@@ -235,6 +275,34 @@ mod tests {
     use windows_sys::Win32::Security::Cryptography::{
         CERT_ECC_SIGNATURE, CRYPT_INTEGER_BLOB, CryptDecodeObjectEx, X509_ASN_ENCODING, X509_ECC_SIGNATURE,
     };
+
+    #[test]
+    fn test_ecdsa_schemes_curve_selection() {
+        use rustls::crypto::SignatureScheme;
+
+        use super::ecdsa_schemes;
+
+        let p256 = &[SignatureScheme::ECDSA_NISTP256_SHA256][..];
+        let p384 = &[SignatureScheme::ECDSA_NISTP384_SHA384][..];
+        let p521 = &[SignatureScheme::ECDSA_NISTP521_SHA512][..];
+
+        // The curve name property wins over the algorithm name and key length
+        assert_eq!(ecdsa_schemes(Some("nistP256"), Some("ECDH"), 256), p256);
+        assert_eq!(ecdsa_schemes(Some("secP384r1"), Some("ECDSA"), 384), p384);
+        assert_eq!(ecdsa_schemes(Some("nistP521"), None, 521), p521);
+        assert_eq!(ecdsa_schemes(Some("brainpoolP256r1"), Some("ECDSA"), 256), &[]);
+        assert_eq!(ecdsa_schemes(Some("brainpoolP384r1"), Some("ECDH"), 384), &[]);
+
+        // Fixed-curve algorithm names
+        assert_eq!(ecdsa_schemes(None, Some("ECDSA_P256"), 0), p256);
+        assert_eq!(ecdsa_schemes(None, Some("ECDH_P384"), 0), p384);
+        assert_eq!(ecdsa_schemes(Some(""), Some("ECDH_P521"), 0), p521);
+
+        // Key length is the last resort
+        assert_eq!(ecdsa_schemes(None, Some("ECDH"), 384), p384);
+        assert_eq!(ecdsa_schemes(None, None, 256), p256);
+        assert_eq!(ecdsa_schemes(None, None, 255), &[]);
+    }
 
     // Extract the big-endian magnitude of a CNG integer blob, which is stored in little-endian order.
     unsafe fn blob_to_be(blob: &CRYPT_INTEGER_BLOB) -> Vec<u8> {
