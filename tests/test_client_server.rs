@@ -10,65 +10,23 @@ mod client {
         sync::Arc,
     };
 
-    use rustls::{
-        client::ResolvesClientCert, sign::CertifiedKey, ClientConfig, ClientConnection,
-        RootCertStore, SignatureScheme, Stream,
-    };
-    use rustls_pki_types::CertificateDer;
+    use rustls::{ClientConfig, ClientConnection, RootCertStore, Stream};
 
     use rustls_cng::{
-        signer::CngSigningKey,
+        config::{CngCredentials, WithClientCngCredentials},
         store::{CertStore, Pkcs12Flags},
     };
 
-    #[derive(Debug)]
-    pub struct ClientCertResolver(CertStore, String);
-
-    fn get_chain(
-        store: &CertStore,
-        name: &str,
-    ) -> anyhow::Result<(Vec<CertificateDer<'static>>, CngSigningKey)> {
+    fn get_credentials(store: &CertStore, name: &str) -> anyhow::Result<CngCredentials> {
         let contexts = store.find_by_subject_str(name)?;
-        let context = contexts
-            .first()
-            .ok_or_else(|| anyhow::Error::msg("No client cert"))?;
+        let context = contexts.first().ok_or_else(|| anyhow::Error::msg("No client cert"))?;
         let key = context.acquire_key(true)?;
-        let signing_key = CngSigningKey::new(key)?;
-        let chain = context
-            .as_chain_der()?
-            .into_iter()
-            .map(Into::into)
-            .collect();
-        Ok((chain, signing_key))
-    }
-
-    impl ResolvesClientCert for ClientCertResolver {
-        fn resolve(
-            &self,
-            _acceptable_issuers: &[&[u8]],
-            sigschemes: &[SignatureScheme],
-        ) -> Option<Arc<CertifiedKey>> {
-            let (chain, signing_key) = get_chain(&self.0, &self.1).ok()?;
-            for scheme in signing_key.supported_schemes() {
-                if sigschemes.contains(scheme) {
-                    return Some(Arc::new(CertifiedKey {
-                        cert: chain,
-                        key: Arc::new(signing_key),
-                        ocsp: None,
-                    }));
-                }
-            }
-            None
-        }
-
-        fn has_certs(&self) -> bool {
-            true
-        }
+        let chain = context.as_chain_der()?.into_iter().map(Into::into).collect();
+        Ok(CngCredentials { key, chain })
     }
 
     pub fn run_client(port: u16) -> anyhow::Result<()> {
-        let store =
-            CertStore::from_pkcs12(super::CLIENT_PFX, super::PASSWORD, Pkcs12Flags::default())?;
+        let store = CertStore::from_pkcs12(super::CLIENT_PFX, super::PASSWORD, Pkcs12Flags::default())?;
 
         let ca_cert_context = store.find_by_subject_str(super::CA_SUBJECT)?;
         let ca_cert = ca_cert_context.first().unwrap();
@@ -76,15 +34,13 @@ mod client {
         let mut root_store = RootCertStore::empty();
         root_store.add(ca_cert.as_der().into())?;
 
+        let credentials = get_credentials(&store, "rustls-client")?;
+
         let client_config = ClientConfig::builder()
             .with_root_certificates(root_store)
-            .with_client_cert_resolver(Arc::new(ClientCertResolver(
-                store,
-                "rustls-client".to_string(),
-            )));
+            .with_client_cng_credentials(credentials)?;
 
-        let mut connection =
-            ClientConnection::new(Arc::new(client_config), "rustls-server".try_into()?)?;
+        let mut connection = ClientConnection::new(Arc::new(client_config), "rustls-server".try_into()?)?;
 
         let mut client = TcpStream::connect(format!("localhost:{port}"))?;
 
@@ -106,42 +62,40 @@ mod server {
     use std::{
         io::{Read, Write},
         net::{Shutdown, TcpListener, TcpStream},
-        sync::{mpsc::Sender, Arc},
+        sync::{Arc, mpsc::Sender},
     };
 
     use rustls::{
-        server::{ClientHello, ResolvesServerCert, WebPkiClientVerifier},
-        sign::CertifiedKey,
         RootCertStore, ServerConfig, ServerConnection, Stream,
+        server::{ClientHello, WebPkiClientVerifier},
     };
     use rustls_cng::{
-        signer::CngSigningKey,
+        config::{CngCredentials, WithServerCngCredentials},
         store::{CertStore, Pkcs12Flags},
     };
 
-    #[derive(Debug)]
-    pub struct ServerCertResolver(CertStore);
+    fn resolve(store: &CertStore, client_hello: &ClientHello) -> Result<CngCredentials, rustls::Error> {
+        let name = client_hello
+            .server_name()
+            .ok_or_else(|| rustls::Error::General("No SNI name".to_owned()))?;
 
-    impl ResolvesServerCert for ServerCertResolver {
-        fn resolve(&self, client_hello: ClientHello) -> Option<Arc<CertifiedKey>> {
-            let name = client_hello.server_name()?;
+        let contexts = store
+            .find_by_subject_str(name)
+            .map_err(|e| rustls::Error::General(e.to_string()))?;
 
-            let contexts = self.0.find_by_subject_str(name).ok()?;
+        let (context, key) = contexts
+            .into_iter()
+            .find_map(|ctx| ctx.acquire_key(true).ok().map(|key| (ctx, key)))
+            .ok_or_else(|| rustls::Error::General("No suitable certificate".to_owned()))?;
 
-            let (context, key) = contexts.into_iter().find_map(|ctx| {
-                let key = ctx.acquire_key(true).ok()?;
-                CngSigningKey::new(key).ok().map(|key| (ctx, key))
-            })?;
+        let chain = context
+            .as_chain_der()
+            .map_err(|e| rustls::Error::General(e.to_string()))?
+            .into_iter()
+            .map(Into::into)
+            .collect();
 
-            let chain = context.as_chain_der().ok()?;
-            let certs = chain.into_iter().map(Into::into).collect();
-
-            Some(Arc::new(CertifiedKey {
-                cert: certs,
-                key: Arc::new(key),
-                ocsp: None,
-            }))
-        }
+        Ok(CngCredentials { key, chain })
     }
 
     fn handle_connection(mut stream: TcpStream, config: Arc<ServerConfig>) -> anyhow::Result<()> {
@@ -159,8 +113,7 @@ mod server {
     }
 
     pub fn run_server(sender: Sender<u16>) -> anyhow::Result<()> {
-        let store =
-            CertStore::from_pkcs12(super::SERVER_PFX, super::PASSWORD, Pkcs12Flags::default())?;
+        let store = CertStore::from_pkcs12(super::SERVER_PFX, super::PASSWORD, Pkcs12Flags::default())?;
 
         let ca_cert_context = store.find_by_subject_str(super::CA_SUBJECT)?;
         let ca_cert = ca_cert_context.first().unwrap();
@@ -168,13 +121,11 @@ mod server {
         let mut root_store = RootCertStore::empty();
         root_store.add(ca_cert.as_der().into())?;
 
-        let verifier = WebPkiClientVerifier::builder(Arc::new(root_store))
-            .build()
-            .unwrap();
+        let verifier = WebPkiClientVerifier::builder(Arc::new(root_store)).build().unwrap();
 
         let server_config = ServerConfig::builder()
             .with_client_cert_verifier(verifier)
-            .with_cert_resolver(Arc::new(ServerCertResolver(store)));
+            .with_server_cng_credentials(move |client_hello| resolve(&store, client_hello));
 
         let server = TcpListener::bind("127.0.0.1:0")?;
 
@@ -193,10 +144,9 @@ fn test_client_server() {
     let (tx, rx) = std::sync::mpsc::channel();
 
     std::thread::spawn(move || {
-        assert!(server::run_server(tx).is_ok());
+        server::run_server(tx).expect("server test failed");
     });
 
-    if let Ok(port) = rx.recv() {
-        client::run_client(port).unwrap();
-    }
+    let port = rx.recv().expect("server failed to start");
+    client::run_client(port).expect("client test failed");
 }

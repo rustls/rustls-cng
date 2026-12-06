@@ -7,15 +7,12 @@ use std::{
 
 use clap::Parser;
 use rustls::{
-    server::{ClientHello, ResolvesServerCert, WebPkiClientVerifier},
-    sign::CertifiedKey,
     RootCertStore, ServerConfig, ServerConnection, Stream,
+    server::{ClientHello, WebPkiClientVerifier},
 };
-
-use rustls_cng::store::Pkcs12Flags;
 use rustls_cng::{
-    signer::CngSigningKey,
-    store::{CertStore, CertStoreType},
+    config::{CngCredentials, WithServerCngCredentials},
+    store::{CertStore, CertStoreType, Pkcs12Flags},
 };
 
 const PORT: u16 = 8000;
@@ -31,60 +28,46 @@ struct AppParams {
     )]
     ca_cert: String,
 
-    #[clap(
-        action,
-        short = 'k',
-        long = "keystore",
-        help = "Use external PFX keystore"
-    )]
+    #[clap(action, short = 'k', long = "keystore", help = "Use external PFX keystore")]
     keystore: Option<PathBuf>,
 
-    #[clap(
-        action,
-        short = 'p',
-        long = "password",
-        help = "Keystore password or card pin"
-    )]
+    #[clap(action, short = 'p', long = "password", help = "Keystore password or card pin")]
     password: Option<String>,
 }
 
-#[derive(Debug)]
-pub struct ServerCertResolver {
-    store: CertStore,
-    pin: Option<String>,
-}
+fn resolve(store: &CertStore, pin: Option<&str>, client_hello: &ClientHello) -> Result<CngCredentials, rustls::Error> {
+    println!("Client hello server name: {:?}", client_hello.server_name());
+    let name = client_hello
+        .server_name()
+        .ok_or_else(|| rustls::Error::General("No SNI name".to_owned()))?;
 
-impl ResolvesServerCert for ServerCertResolver {
-    fn resolve(&self, client_hello: ClientHello) -> Option<Arc<CertifiedKey>> {
-        println!("Client hello server name: {:?}", client_hello.server_name());
-        let name = client_hello.server_name()?;
+    // look up certificate by subject
+    let contexts = store
+        .find_by_subject_str(name)
+        .map_err(|e| rustls::Error::General(e.to_string()))?;
 
-        // look up certificate by subject
-        let contexts = self.store.find_by_subject_str(name).ok()?;
-
-        // attempt to acquire a private key and construct CngSigningKey
-        let (context, key) = contexts.into_iter().find_map(|ctx| {
+    // attempt to acquire a private key
+    let (context, key) = contexts
+        .into_iter()
+        .find_map(|ctx| {
             let key = ctx.acquire_key(true).ok()?;
-            if let Some(ref pin) = self.pin {
+            if let Some(pin) = pin {
                 key.set_pin(pin).ok()?;
             }
-            CngSigningKey::new(key).ok().map(|key| (ctx, key))
-        })?;
+            Some((ctx, key))
+        })
+        .ok_or_else(|| rustls::Error::General("No suitable certificate".to_owned()))?;
 
-        println!("Key alg group: {:?}", key.key().algorithm_group());
-        println!("Key alg: {:?}", key.key().algorithm());
+    println!("Key alg group: {:?}", key.algorithm_group());
+    println!("Key alg: {:?}", key.algorithm());
 
-        // attempt to acquire a full certificate chain
-        let chain = context.as_chain_der().ok()?;
-        let certs = chain.into_iter().map(Into::into).collect();
+    // attempt to acquire a full certificate chain
+    let chain = context
+        .as_chain_der()
+        .map_err(|e| rustls::Error::General(e.to_string()))?;
+    let chain = chain.into_iter().map(Into::into).collect();
 
-        // return CertifiedKey instance
-        Some(Arc::new(CertifiedKey {
-            cert: certs,
-            key: Arc::new(key),
-            ocsp: None,
-        }))
-    }
+    Ok(CngCredentials { key, chain })
 }
 
 fn handle_connection(mut stream: TcpStream, config: Arc<ServerConfig>) -> anyhow::Result<()> {
@@ -98,10 +81,7 @@ fn handle_connection(mut stream: TcpStream, config: Arc<ServerConfig>) -> anyhow
     }
 
     println!("Protocol version: {:?}", tls_stream.conn.protocol_version());
-    println!(
-        "Cipher suite: {:?}",
-        tls_stream.conn.negotiated_cipher_suite()
-    );
+    println!("Cipher suite: {:?}", tls_stream.conn.negotiated_cipher_suite());
     println!("SNI host name: {:?}", tls_stream.conn.server_name());
     println!(
         "Peer certificates: {:?}",
@@ -148,16 +128,11 @@ fn main() -> anyhow::Result<()> {
     let mut root_store = RootCertStore::empty();
     root_store.add(ca_cert.as_der().into())?;
 
-    let verifier = WebPkiClientVerifier::builder(Arc::new(root_store))
-        .build()
-        .unwrap();
+    let verifier = WebPkiClientVerifier::builder(Arc::new(root_store)).build().unwrap();
 
     let server_config = ServerConfig::builder()
         .with_client_cert_verifier(verifier)
-        .with_cert_resolver(Arc::new(ServerCertResolver {
-            store,
-            pin: params.password.clone(),
-        }));
+        .with_server_cng_credentials(move |client_hello| resolve(&store, params.password.as_deref(), client_hello));
 
     let server = TcpListener::bind(format!("0.0.0.0:{PORT}"))?;
 

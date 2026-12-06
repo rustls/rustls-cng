@@ -3,13 +3,14 @@
 use std::sync::Arc;
 
 use rustls::{
+    SignatureAlgorithm, SignatureScheme,
+    pki_types::SubjectPublicKeyInfoDer,
     sign::{Signer, SigningKey},
-    SignatureAlgorithm, SignatureScheme, {Error, OtherError},
+    {Error, OtherError},
 };
 use windows_sys::Win32::Security::Cryptography::{
-    BCryptHash, CryptEncodeObjectEx, BCRYPT_SHA256_ALG_HANDLE, BCRYPT_SHA384_ALG_HANDLE,
-    BCRYPT_SHA512_ALG_HANDLE, CERT_ECC_SIGNATURE, CRYPT_INTEGER_BLOB, X509_ASN_ENCODING,
-    X509_ECC_SIGNATURE,
+    BCRYPT_SHA256_ALG_HANDLE, BCRYPT_SHA384_ALG_HANDLE, BCRYPT_SHA512_ALG_HANDLE, BCryptHash, CERT_ECC_SIGNATURE,
+    CRYPT_INTEGER_BLOB, CryptEncodeObjectEx, X509_ASN_ENCODING, X509_ECC_SIGNATURE,
 };
 
 use crate::key::{AlgorithmGroup, NCryptKey, SignaturePadding};
@@ -85,6 +86,7 @@ pub struct CngSigningKey {
     key: NCryptKey,
     algorithm_group: AlgorithmGroup,
     bits: u32,
+    public_key: Option<Vec<u8>>,
 }
 
 impl CngSigningKey {
@@ -92,10 +94,12 @@ impl CngSigningKey {
     pub fn new(key: NCryptKey) -> crate::Result<Self> {
         let group = key.algorithm_group()?;
         let bits = key.bits()?;
+        let public_key = key.public_key_info().ok();
         Ok(Self {
             key,
             algorithm_group: group,
             bits,
+            public_key,
         })
     }
 
@@ -145,27 +149,15 @@ impl CngSigner {
     // hash function using BCryptHash function which uses FIPS certified SymCrypt
     fn hash(&self, message: &[u8]) -> Result<(Vec<u8>, SignaturePadding), Error> {
         let (alg, padding) = match self.scheme {
-            SignatureScheme::RSA_PKCS1_SHA256 => {
-                (BCRYPT_SHA256_ALG_HANDLE, SignaturePadding::Pkcs1)
-            }
-            SignatureScheme::RSA_PKCS1_SHA384 => {
-                (BCRYPT_SHA384_ALG_HANDLE, SignaturePadding::Pkcs1)
-            }
-            SignatureScheme::RSA_PKCS1_SHA512 => {
-                (BCRYPT_SHA512_ALG_HANDLE, SignaturePadding::Pkcs1)
-            }
+            SignatureScheme::RSA_PKCS1_SHA256 => (BCRYPT_SHA256_ALG_HANDLE, SignaturePadding::Pkcs1),
+            SignatureScheme::RSA_PKCS1_SHA384 => (BCRYPT_SHA384_ALG_HANDLE, SignaturePadding::Pkcs1),
+            SignatureScheme::RSA_PKCS1_SHA512 => (BCRYPT_SHA512_ALG_HANDLE, SignaturePadding::Pkcs1),
             SignatureScheme::RSA_PSS_SHA256 => (BCRYPT_SHA256_ALG_HANDLE, SignaturePadding::Pss),
             SignatureScheme::RSA_PSS_SHA384 => (BCRYPT_SHA384_ALG_HANDLE, SignaturePadding::Pss),
             SignatureScheme::RSA_PSS_SHA512 => (BCRYPT_SHA512_ALG_HANDLE, SignaturePadding::Pss),
-            SignatureScheme::ECDSA_NISTP256_SHA256 => {
-                (BCRYPT_SHA256_ALG_HANDLE, SignaturePadding::None)
-            }
-            SignatureScheme::ECDSA_NISTP384_SHA384 => {
-                (BCRYPT_SHA384_ALG_HANDLE, SignaturePadding::None)
-            }
-            SignatureScheme::ECDSA_NISTP521_SHA512 => {
-                (BCRYPT_SHA512_ALG_HANDLE, SignaturePadding::None)
-            }
+            SignatureScheme::ECDSA_NISTP256_SHA256 => (BCRYPT_SHA256_ALG_HANDLE, SignaturePadding::None),
+            SignatureScheme::ECDSA_NISTP384_SHA384 => (BCRYPT_SHA384_ALG_HANDLE, SignaturePadding::None),
+            SignatureScheme::ECDSA_NISTP521_SHA512 => (BCRYPT_SHA512_ALG_HANDLE, SignaturePadding::None),
             _ => return Err(Error::General("Unsupported signature scheme".to_owned())),
         };
 
@@ -190,9 +182,7 @@ impl CngSigner {
             );
 
             if status != 0 {
-                return Err(Error::General(format!(
-                    "BCryptHash failed with status: 0x{status:X}"
-                )));
+                return Err(Error::General(format!("BCryptHash failed with status: 0x{status:X}")));
             }
         }
         Ok((hash, padding))
@@ -240,6 +230,10 @@ impl SigningKey for CngSigningKey {
             AlgorithmGroup::Ecdsa | AlgorithmGroup::Ecdh => SignatureAlgorithm::ECDSA,
         }
     }
+
+    fn public_key(&self) -> Option<SubjectPublicKeyInfoDer<'_>> {
+        self.public_key.as_deref().map(SubjectPublicKeyInfoDer::from)
+    }
 }
 
 #[cfg(test)]
@@ -247,8 +241,7 @@ mod tests {
     use std::ptr;
 
     use windows_sys::Win32::Security::Cryptography::{
-        CryptDecodeObjectEx, CERT_ECC_SIGNATURE, CRYPT_INTEGER_BLOB, X509_ASN_ENCODING,
-        X509_ECC_SIGNATURE,
+        CERT_ECC_SIGNATURE, CRYPT_INTEGER_BLOB, CryptDecodeObjectEx, X509_ASN_ENCODING, X509_ECC_SIGNATURE,
     };
 
     // Extract the big-endian magnitude of a CNG integer blob, which is stored in little-endian order.

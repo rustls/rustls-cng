@@ -6,103 +6,41 @@ use std::{
 };
 
 use clap::Parser;
-use rustls::{
-    client::ResolvesClientCert, sign::CertifiedKey, ClientConfig, ClientConnection, RootCertStore,
-    SignatureScheme, Stream,
-};
+use rustls::{ClientConfig, ClientConnection, RootCertStore, Stream, pki_types::ServerName};
 use rustls_cng::{
-    signer::CngSigningKey,
+    config::{CngCredentials, WithClientCngCredentials},
     store::{CertStore, CertStoreType, Pkcs12Flags},
 };
-use rustls_pki_types::{CertificateDer, ServerName};
 
 const PORT: u16 = 8000;
 
-#[derive(Debug)]
-pub struct ClientCertResolver {
-    store: CertStore,
-    cert_name: String,
-    pin: Option<String>,
-}
-
-fn get_chain(
-    store: &CertStore,
-    name: &str,
-) -> anyhow::Result<(Vec<CertificateDer<'static>>, CngSigningKey)> {
+fn get_credentials(store: &CertStore, name: &str, pin: Option<&str>) -> anyhow::Result<CngCredentials> {
     let contexts = store.find_by_subject_str(name)?;
-    let context = contexts
-        .first()
-        .ok_or_else(|| anyhow::Error::msg("No client cert"))?;
+    let context = contexts.first().ok_or_else(|| anyhow::Error::msg("No client cert"))?;
     let key = context.acquire_key(true)?;
-    let signing_key = CngSigningKey::new(key)?;
-    let chain = context
-        .as_chain_der()?
-        .into_iter()
-        .map(Into::into)
-        .collect();
-    Ok((chain, signing_key))
-}
-
-impl ResolvesClientCert for ClientCertResolver {
-    fn resolve(
-        &self,
-        _acceptable_issuers: &[&[u8]],
-        sigschemes: &[SignatureScheme],
-    ) -> Option<Arc<CertifiedKey>> {
-        println!("Server sig schemes: {sigschemes:#?}");
-        let (chain, signing_key) = get_chain(&self.store, &self.cert_name).ok()?;
-        if let Some(ref pin) = self.pin {
-            signing_key.key().set_pin(pin).ok()?;
-        }
-        for scheme in signing_key.supported_schemes() {
-            if sigschemes.contains(scheme) {
-                return Some(Arc::new(CertifiedKey {
-                    cert: chain,
-                    key: Arc::new(signing_key),
-                    ocsp: None,
-                }));
-            }
-        }
-        None
+    if let Some(pin) = pin {
+        key.set_pin(pin)?;
     }
-
-    fn has_certs(&self) -> bool {
-        true
-    }
+    let chain = context.as_chain_der()?.into_iter().map(Into::into).collect();
+    Ok(CngCredentials { key, chain })
 }
 
 #[derive(Parser)]
 #[clap(name = "rustls-client-sample")]
 struct AppParams {
-    #[clap(
-        short = 'c',
-        long = "ca-cert",
-        help = "CA cert name to verify the peer certificate"
-    )]
+    #[clap(short = 'c', long = "ca-cert", help = "CA cert name to verify the peer certificate")]
     ca_cert: String,
 
     #[clap(short = 'k', long = "keystore", help = "Use external PFX keystore")]
     keystore: Option<PathBuf>,
 
-    #[clap(
-        short = 'p',
-        long = "password",
-        help = "Keystore password or token pin"
-    )]
+    #[clap(short = 'p', long = "password", help = "Keystore password or token pin")]
     password: Option<String>,
 
-    #[clap(
-        short = 's',
-        long = "server-name",
-        help = "Server name for TLS SNI extension"
-    )]
+    #[clap(short = 's', long = "server-name", help = "Server name for TLS SNI extension")]
     server_name: String,
 
-    #[clap(
-        short = 'l',
-        long = "client-cert",
-        help = "Client cert name for client auth"
-    )]
+    #[clap(short = 'l', long = "client-cert", help = "Client cert name for client auth")]
     client_cert: String,
 
     #[clap(help = "Server address")]
@@ -129,13 +67,11 @@ fn main() -> anyhow::Result<()> {
     let mut root_store = RootCertStore::empty();
     root_store.add(ca_cert.as_der().into())?;
 
+    let credentials = get_credentials(&store, &params.client_cert, params.password.as_deref())?;
+
     let client_config = ClientConfig::builder()
         .with_root_certificates(root_store)
-        .with_client_cert_resolver(Arc::new(ClientCertResolver {
-            store,
-            cert_name: params.client_cert.clone(),
-            pin: params.password.clone(),
-        }));
+        .with_client_cng_credentials(credentials)?;
 
     let server_name = ServerName::try_from(params.server_name.as_str())?.to_owned();
     let mut connection = ClientConnection::new(Arc::new(client_config), server_name)?;
