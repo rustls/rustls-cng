@@ -152,6 +152,12 @@ impl NCryptKey {
         self.get_string_property(NCRYPT_ALGORITHM_PROPERTY)
     }
 
+    /// Return the ECC curve name of the key, such as `nistP256`.
+    /// Not every key storage provider supports this property, and it is only defined for ECC keys.
+    pub fn ecc_curve_name(&self) -> Result<String> {
+        self.get_string_property(NCRYPT_ECC_CURVE_NAME_PROPERTY)
+    }
+
     /// Return the DER-encoded SubjectPublicKeyInfo structure of this key
     pub fn public_key_info(&self) -> Result<Vec<u8>> {
         unsafe {
