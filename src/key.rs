@@ -246,35 +246,35 @@ impl NCryptKey {
 
     /// Sign a given digest with this key. The `hash` slice must be 32, 48, or 64 bytes long.
     pub fn sign(&self, hash: &[u8], padding: SignaturePadding) -> Result<Vec<u8>> {
+        let hash_alg = match hash.len() {
+            32 => BCRYPT_SHA256_ALGORITHM,
+            48 => BCRYPT_SHA384_ALGORITHM,
+            64 => BCRYPT_SHA512_ALGORITHM,
+            _ => return Err(CngError::InvalidHashLength),
+        };
+
+        let pkcs1;
+        let pss;
+
+        let (info, flag) = match padding {
+            SignaturePadding::Pkcs1 => {
+                pkcs1 = BCRYPT_PKCS1_PADDING_INFO { pszAlgId: hash_alg };
+                (&pkcs1 as *const _ as *const c_void, BCRYPT_PAD_PKCS1)
+            }
+            SignaturePadding::Pss => {
+                pss = BCRYPT_PSS_PADDING_INFO {
+                    pszAlgId: hash_alg,
+                    cbSalt: hash.len() as u32,
+                };
+                (&pss as *const _ as *const c_void, BCRYPT_PAD_PSS)
+            }
+            SignaturePadding::None => (ptr::null(), NCRYPT_FLAGS::default()),
+        };
+
+        let mut result = 0;
+        let dwflags = flag | if self.silent { NCRYPT_SILENT_FLAG } else { 0 };
+
         unsafe {
-            let hash_alg = match hash.len() {
-                32 => BCRYPT_SHA256_ALGORITHM,
-                48 => BCRYPT_SHA384_ALGORITHM,
-                64 => BCRYPT_SHA512_ALGORITHM,
-                _ => return Err(CngError::InvalidHashLength),
-            };
-
-            let pkcs1;
-            let pss;
-
-            let (info, flag) = match padding {
-                SignaturePadding::Pkcs1 => {
-                    pkcs1 = BCRYPT_PKCS1_PADDING_INFO { pszAlgId: hash_alg };
-                    (&pkcs1 as *const _ as *const c_void, BCRYPT_PAD_PKCS1)
-                }
-                SignaturePadding::Pss => {
-                    pss = BCRYPT_PSS_PADDING_INFO {
-                        pszAlgId: hash_alg,
-                        cbSalt: hash.len() as u32,
-                    };
-                    (&pss as *const _ as *const c_void, BCRYPT_PAD_PSS)
-                }
-                SignaturePadding::None => (ptr::null(), NCRYPT_FLAGS::default()),
-            };
-
-            let mut result = 0;
-            let dwflags = flag | if self.silent { NCRYPT_SILENT_FLAG } else { 0 };
-
             CngError::from_hresult(NCryptSignHash(
                 self.inner(),
                 info,
