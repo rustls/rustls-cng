@@ -286,7 +286,7 @@ mod tests {
 
     #[test]
     fn test_ecdsa_schemes_curve_selection() {
-        use rustls::crypto::SignatureScheme;
+        use rustls::SignatureScheme;
 
         use super::ecdsa_schemes;
 
