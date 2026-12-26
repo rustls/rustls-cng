@@ -21,6 +21,7 @@ rustls = { version = "0.24.0-dev.4", default-features = false }
 time = { version = "0.3", default-features = false, optional = true }
 bitflags = "2"
 windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
+zeroize = "1"
 
 [dev-dependencies]
 rustls-aws-lc-rs = "0.24.0-dev.4"

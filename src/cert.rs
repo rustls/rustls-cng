@@ -43,12 +43,20 @@ pub struct CertContext(Arc<InnerContext>);
 
 impl CertContext {
     /// Construct CertContext as an owned object which automatically frees the inner handle
-    pub fn new_owned(context: *const CERT_CONTEXT) -> Self {
+    ///
+    /// # Safety
+    ///
+    /// `context` must be a valid certificate context, and its reference must not be released by anything else.
+    pub unsafe fn new_owned(context: *const CERT_CONTEXT) -> Self {
         Self(Arc::new(InnerContext::Owned(context)))
     }
 
     /// Construct CertContext as a borrowed object which does not free the inner handle
-    pub fn new_borrowed(context: *const CERT_CONTEXT) -> Self {
+    ///
+    /// # Safety
+    ///
+    /// `context` must be a valid certificate context which outlives the returned instance and all its clones.
+    pub unsafe fn new_borrowed(context: *const CERT_CONTEXT) -> Self {
         Self(Arc::new(InnerContext::Borrowed(context)))
     }
 
@@ -62,6 +70,7 @@ impl CertContext {
     pub fn acquire_key(&self, silent: bool) -> Result<NCryptKey> {
         let mut handle = HCRYPTPROV_OR_NCRYPT_KEY_HANDLE::default();
         let mut key_spec = CERT_KEY_SPEC::default();
+        let mut caller_free = 0;
 
         let flags = if silent { CRYPT_ACQUIRE_SILENT_FLAG } else { 0 } | CRYPT_ACQUIRE_ONLY_NCRYPT_KEY_FLAG;
 
@@ -72,10 +81,16 @@ impl CertContext {
                 ptr::null(),
                 &mut handle,
                 &mut key_spec,
-                ptr::null_mut(),
+                &mut caller_free,
             ) != 0;
             if result {
-                let mut key = NCryptKey::new_owned(handle);
+                // The handle may belong to the certificate context, e.g. for non-persisted PKCS#12 keys.
+                // In this case we must not free it, and the context must outlive the key.
+                let mut key = if caller_free != 0 {
+                    NCryptKey::new_owned(handle)
+                } else {
+                    NCryptKey::new_cert_owned(handle, self.clone())
+                };
                 key.set_silent(silent);
                 Ok(key)
             } else {
@@ -90,6 +105,10 @@ impl CertContext {
     }
 
     /// Return DER-encoded X.509 certificate chain.
+    ///
+    /// The chain is built from the local certificate stores and the local URL cache only. Missing
+    /// intermediate certificates are not downloaded, so they should be installed on the machine.
+    /// The chain is not checked for trust, expiration or revocation.
     // (1) exclude the root. (2) check leaf cert to determine whether to use HKLM engine or HKCU engine
     pub fn as_chain_der(&self) -> Result<Vec<Vec<u8>>> {
         unsafe {
@@ -120,7 +139,7 @@ impl CertContext {
                 ptr::null(),
                 ptr::null_mut(),
                 &param,
-                0,
+                CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL,
                 ptr::null(),
                 &mut context,
             ) != 0;

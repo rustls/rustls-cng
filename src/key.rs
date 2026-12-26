@@ -4,7 +4,7 @@ use std::{os::raw::c_void, ptr, str::FromStr, sync::Arc};
 
 use windows_sys::{Win32::Security::Cryptography::*, core::PCWSTR};
 
-use crate::{Result, error::CngError, utf16z};
+use crate::{Result, cert::CertContext, error::CngError, secret_utf16z};
 
 /// Algorithm group of the CNG private key
 #[derive(Debug, Clone, Copy, Eq, PartialEq, PartialOrd)]
@@ -39,6 +39,8 @@ pub enum SignaturePadding {
 enum InnerKey {
     Owned(NCRYPT_KEY_HANDLE),
     Borrowed(NCRYPT_KEY_HANDLE),
+    /// The handle is owned by the certificate context, which must be kept alive while the key is in use
+    CertOwned(NCRYPT_KEY_HANDLE, #[allow(dead_code)] CertContext),
 }
 
 impl InnerKey {
@@ -46,6 +48,7 @@ impl InnerKey {
         match self {
             Self::Owned(handle) => *handle,
             Self::Borrowed(handle) => *handle,
+            Self::CertOwned(handle, _) => *handle,
         }
     }
 }
@@ -56,7 +59,7 @@ impl Drop for InnerKey {
             Self::Owned(handle) => unsafe {
                 let _ = NCryptFreeObject(*handle);
             },
-            Self::Borrowed(_) => {}
+            Self::Borrowed(_) | Self::CertOwned(..) => {}
         }
     }
 }
@@ -70,7 +73,11 @@ pub struct NCryptKey {
 
 impl NCryptKey {
     /// Create an owned instance which frees the underlying handle automatically
-    pub fn new_owned(handle: NCRYPT_KEY_HANDLE) -> Self {
+    ///
+    /// # Safety
+    ///
+    /// `handle` must be a valid CNG key handle which is not freed by anything else.
+    pub unsafe fn new_owned(handle: NCRYPT_KEY_HANDLE) -> Self {
         NCryptKey {
             inner: Arc::new(InnerKey::Owned(handle)),
             silent: true,
@@ -78,9 +85,21 @@ impl NCryptKey {
     }
 
     /// Create a borrowed instance which doesn't free the key handle
-    pub fn new_borrowed(handle: NCRYPT_KEY_HANDLE) -> Self {
+    ///
+    /// # Safety
+    ///
+    /// `handle` must be a valid CNG key handle which outlives the returned instance and all its clones.
+    pub unsafe fn new_borrowed(handle: NCRYPT_KEY_HANDLE) -> Self {
         NCryptKey {
             inner: Arc::new(InnerKey::Borrowed(handle)),
+            silent: true,
+        }
+    }
+
+    /// Create an instance for a handle which is freed together with the given certificate context
+    pub(crate) fn new_cert_owned(handle: NCRYPT_KEY_HANDLE, context: CertContext) -> Self {
+        NCryptKey {
+            inner: Arc::new(InnerKey::CertOwned(handle, context)),
             silent: true,
         }
     }
@@ -224,7 +243,7 @@ impl NCryptKey {
 
     /// Set a pin code for hardware tokens
     pub fn set_pin(&self, pin: &str) -> Result<()> {
-        let pin_val = utf16z!(pin);
+        let pin_val = secret_utf16z(pin);
 
         let result = unsafe {
             NCryptSetProperty(
@@ -299,6 +318,8 @@ impl NCryptKey {
                 dwflags,
             ))?;
 
+            // The first call may overestimate the size; keep only the bytes actually written.
+            signature.truncate(result as usize);
             Ok(signature)
         }
     }

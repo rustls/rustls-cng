@@ -16,33 +16,34 @@ use rustls_util::StreamOwned;
 
 const PORT: u16 = 8000;
 
-fn resolve(store: &CertStore, client_hello: &ClientHello) -> Result<CngCredentials, rustls::Error> {
-    let name = client_hello
-        .server_name()
-        .ok_or_else(|| rustls::Error::NoSuitableCertificate)
-        .inspect_err(|e| println!("{}", e))?;
-
-    let contexts = store
-        .find_by_subject_str(name)
-        .map_err(|_| rustls::Error::NoSuitableCertificate)
-        .inspect_err(|e| println!("{}", e))?;
-
-    let (context, key) = contexts
+fn get_credentials(name: &str) -> Result<CngCredentials, Box<dyn std::error::Error>> {
+    let store = CertStore::open(CertStoreType::CurrentUser, "my")?;
+    let (context, key) = store
+        .find_by_subject_str(name)?
         .into_iter()
         .find_map(|ctx| {
             let key = ctx.acquire_key(false).ok()?;
             Some((ctx, key))
         })
-        .ok_or_else(|| rustls::Error::NoSuitableCertificate)
-        .inspect_err(|e| println!("{}", e))?;
+        .ok_or("No server cert")?;
+    let chain = context.as_chain_der()?.into_iter().map(Into::into).collect();
+    Ok(CngCredentials { key, chain })
+}
 
-    let chain = context
-        .as_chain_der()
-        .map_err(|_| rustls::Error::NoSuitableCertificate)
-        .inspect_err(|e| println!("{}", e))?;
-
-    let certs = chain.into_iter().map(Into::into).collect();
-    Ok(CngCredentials { key, chain: certs })
+// The SNI name is controlled by the client, so it is only compared with the configured name
+// and never used to search the certificate store.
+fn resolve(
+    server_name: &str,
+    credentials: &CngCredentials,
+    client_hello: &ClientHello,
+) -> Result<CngCredentials, rustls::Error> {
+    match client_hello.server_name() {
+        Some(name) if name.as_ref().eq_ignore_ascii_case(server_name) => Ok(credentials.clone()),
+        _ => {
+            println!("Missing or unknown server name");
+            Err(rustls::Error::NoSuitableCertificate)
+        }
+    }
 }
 
 fn handle_connection(stream: TcpStream, config: Arc<ServerConfig>) -> Result<(), Box<dyn std::error::Error>> {
@@ -75,7 +76,14 @@ fn accept(server: TcpListener, config: Arc<ServerConfig>) -> Result<(), Box<dyn 
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let store = CertStore::open(CertStoreType::CurrentUser, "my")?;
+    let args = std::env::args().collect::<Vec<_>>();
+    if args.len() < 2 {
+        println!("Usage: {} <server-name> [server-cert-name]", args[0]);
+        return Ok(());
+    }
+
+    let server_name = args[1].clone();
+    let credentials = get_credentials(args.get(2).unwrap_or(&server_name))?;
 
     let mut root_store = RootCertStore::empty();
     root_store.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
@@ -84,13 +92,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let server_config = ServerConfig::builder(Arc::new(rustls_aws_lc_rs::DEFAULT_PROVIDER))
         .with_client_cert_verifier(Arc::new(verifier))
-        .with_server_cng_credentials(move |client_hello| resolve(&store, client_hello))?;
+        .with_server_cng_credentials(move |client_hello| resolve(&server_name, &credentials, client_hello))?;
 
     let server = TcpListener::bind(format!("127.0.0.1:{PORT}"))?;
 
     println!("Listening on port {}", PORT);
 
-    // to test: openssl s_client -servername HOSTNAME -connect localhost:8000
+    // to test: openssl s_client -servername SERVER_NAME -connect localhost:8000
     accept(server, Arc::new(server_config))?;
 
     Ok(())

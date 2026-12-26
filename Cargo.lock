@@ -230,6 +230,7 @@ dependencies = [
  "rustls-util",
  "time",
  "windows-sys",
+ "zeroize",
 ]
 
 [[package]]

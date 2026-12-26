@@ -61,39 +61,36 @@
 //! # Server example
 //!
 //! On the server side the credentials are resolved per connection, e.g. based on the SNI name
-//! sent by the client:
+//! sent by the client. The name is not trusted, so compare it with the names you intend to serve
+//! instead of using it to search the certificate store:
 //!
 //! ```rust,no_run
 //! use std::sync::Arc;
 //!
-//! use rustls::{ServerConfig, server::ClientHello};
+//! use rustls::ServerConfig;
 //! use rustls_cng::{
 //!     config::{CngCredentials, WithServerCngCredentials},
 //!     store::{CertStore, CertStoreType},
 //! };
 //!
-//! fn resolve(store: &CertStore, client_hello: &ClientHello) -> Result<CngCredentials, rustls::Error> {
-//!     let name = client_hello.server_name().ok_or(rustls::Error::NoSuitableCertificate)?;
-//!     let contexts = store
-//!         .find_by_subject_str(name)
-//!         .map_err(|_| rustls::Error::NoSuitableCertificate)?;
-//!
-//!     contexts
-//!         .into_iter()
-//!         .find_map(|ctx| {
-//!             let key = ctx.acquire_key(true).ok()?;
-//!             let chain = ctx.as_chain_der().ok()?.into_iter().map(Into::into).collect();
-//!             Some(CngCredentials { key, chain })
-//!         })
-//!         .ok_or(rustls::Error::NoSuitableCertificate)
-//! }
+//! const SERVER_NAME: &str = "www.example.com";
 //!
 //! fn main() -> Result<(), Box<dyn std::error::Error>> {
 //!     let store = CertStore::open(CertStoreType::LocalMachine, "my")?;
+//!     let contexts = store.find_by_subject_name(format!("CN={SERVER_NAME}"))?;
+//!     let context = contexts.first().ok_or("server certificate not found")?;
+//!
+//!     let credentials = CngCredentials {
+//!         key: context.acquire_key(true)?,
+//!         chain: context.as_chain_der()?.into_iter().map(Into::into).collect(),
+//!     };
 //!
 //!     let config = ServerConfig::builder(Arc::new(rustls_aws_lc_rs::DEFAULT_PROVIDER))
 //!         .with_no_client_auth()
-//!         .with_server_cng_credentials(move |client_hello| resolve(&store, client_hello))?;
+//!         .with_server_cng_credentials(move |client_hello| match client_hello.server_name() {
+//!             Some(name) if name.as_ref().eq_ignore_ascii_case(SERVER_NAME) => Ok(credentials.clone()),
+//!             _ => Err(rustls::Error::NoSuitableCertificate),
+//!         })?;
 //!     Ok(())
 //! }
 //! ```
@@ -117,4 +114,12 @@ macro_rules! utf16z {
     ($str: expr) => {
         $str.encode_utf16().chain([0]).collect::<Vec<_>>()
     };
+}
+
+/// Convert a secret string to a NUL-terminated UTF-16 buffer which is wiped on drop.
+fn secret_utf16z(s: &str) -> zeroize::Zeroizing<Vec<u16>> {
+    // Reserve the upper bound in advance: a reallocation would leave a copy of the secret behind.
+    let mut buf = zeroize::Zeroizing::new(Vec::with_capacity(s.len() + 1));
+    buf.extend(s.encode_utf16().chain([0]));
+    buf
 }

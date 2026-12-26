@@ -5,7 +5,7 @@ use std::ptr;
 use bitflags::bitflags;
 use windows_sys::Win32::Security::Cryptography::*;
 
-use crate::{Result, cert::CertContext, error::CngError, utf16z};
+use crate::{Result, cert::CertContext, error::CngError, secret_utf16z, utf16z};
 
 const MY_ENCODING_TYPE: CERT_QUERY_ENCODING_TYPE = PKCS_7_ASN_ENCODING | X509_ASN_ENCODING;
 
@@ -21,10 +21,13 @@ bitflags! {
     /// Set of flags to pass to the ` CertStore::from_pkcs12 ` method.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
     pub struct Pkcs12Flags: u32 {
+        /// Allow the imported private keys to be exported. Not set by default.
+        const EXPORTABLE = 0x0000_0001;
         const INCLUDE_EXTENDED_PROPERTIES = 0x0010;
         const PREFER_CNG_KSP = 0x0000_0100;
         const ALWAYS_CNG_KSP = 0x0000_0200;
         const ALLOW_OVERWRITE_KEY = 0x0000_4000;
+        /// Do not save the imported private keys on disk. Not set by default.
         const NO_PERSIST_KEY = 0x0000_8000;
     }
 }
@@ -77,7 +80,10 @@ impl CertStore {
         }
     }
 
-    /// Import certificate store from a PKCS12 file
+    /// Import certificate store from a PKCS12 file.
+    ///
+    /// Private keys are imported as non-exportable unless [`Pkcs12Flags::EXPORTABLE`] is set, and are
+    /// persisted on disk by Windows unless [`Pkcs12Flags::NO_PERSIST_KEY`] is set.
     pub fn from_pkcs12(data: &[u8], password: &str, flags: Pkcs12Flags) -> Result<CertStore> {
         unsafe {
             let blob = CRYPT_INTEGER_BLOB {
@@ -85,8 +91,8 @@ impl CertStore {
                 pbData: data.as_ptr().cast_mut(),
             };
 
-            let password = utf16z!(password);
-            let store = PFXImportCertStore(&blob, password.as_ptr(), CRYPT_EXPORTABLE | flags.bits());
+            let password = secret_utf16z(password);
+            let store = PFXImportCertStore(&blob, password.as_ptr(), flags.bits());
             if store.is_null() {
                 Err(CngError::from_win32_error())
             } else {
@@ -95,7 +101,10 @@ impl CertStore {
         }
     }
 
-    /// Find a list of certificates matching the subject substring
+    /// Find a list of certificates matching the subject substring.
+    ///
+    /// Do not pass untrusted input, such as the server name from a `ClientHello`: a short string
+    /// may match certificates which were not meant to be used.
     pub fn find_by_subject_str<S>(&self, subject: S) -> Result<Vec<CertContext>>
     where
         S: AsRef<str>,
