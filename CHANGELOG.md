@@ -34,11 +34,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `CertContext::acquire_key` failed for PKCS#12 keys imported with `Pkcs12Flags::NO_PERSIST_KEY`.
+- `CertContext::acquire_key` checks whether the caller owns the returned key handle before freeing it.
 - `NCryptKey::sign` trims the signature to the size reported by the key storage provider.
 
 ### Security
 
-- `CertContext::acquire_key` does not free key handles which are owned by the certificate context.
 - `CngCredentials` with a private key which does not match the certificate are rejected, if the key storage
   provider can export the public key and the `rustls-webpki` feature is enabled.
 - Temporary buffers with PINs and PKCS#12 passwords are zeroized after use.

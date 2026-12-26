@@ -68,6 +68,11 @@ impl CertContext {
     /// Attempt to acquire a CNG private key from this context.
     /// The `silent` parameter indicates whether to suppress the user prompts.
     pub fn acquire_key(&self, silent: bool) -> Result<NCryptKey> {
+        if let Some(mut key) = self.ephemeral_key() {
+            key.set_silent(silent);
+            return Ok(key);
+        }
+
         let mut handle = HCRYPTPROV_OR_NCRYPT_KEY_HANDLE::default();
         let mut key_spec = CERT_KEY_SPEC::default();
         let mut caller_free = 0;
@@ -84,8 +89,8 @@ impl CertContext {
                 &mut caller_free,
             ) != 0;
             if result {
-                // The handle may belong to the certificate context, e.g. for non-persisted PKCS#12 keys.
-                // In this case we must not free it, and the context must outlive the key.
+                // If the handle belongs to the certificate context we must not free it, and the context
+                // must outlive the key.
                 let mut key = if caller_free != 0 {
                     NCryptKey::new_owned(handle)
                 } else {
@@ -96,6 +101,34 @@ impl CertContext {
             } else {
                 Err(CngError::from_win32_error())
             }
+        }
+    }
+
+    // Keys imported with PKCS12_NO_PERSIST_KEY have no key provider info, so CryptAcquireCertificatePrivateKey
+    // cannot find them. Their handle is stored in a property of the certificate context, which owns it.
+    fn ephemeral_key(&self) -> Option<NCryptKey> {
+        let mut handle = NCRYPT_KEY_HANDLE::default();
+        let mut handle_size = mem::size_of::<NCRYPT_KEY_HANDLE>() as u32;
+        let mut info_size = 0u32;
+
+        unsafe {
+            let is_persisted = CertGetCertificateContextProperty(
+                self.inner(),
+                CERT_KEY_PROV_INFO_PROP_ID,
+                ptr::null_mut(),
+                &mut info_size,
+            ) != 0;
+
+            let found = !is_persisted
+                && CertGetCertificateContextProperty(
+                    self.inner(),
+                    CERT_NCRYPT_KEY_HANDLE_PROP_ID,
+                    (&raw mut handle).cast(),
+                    &mut handle_size,
+                ) != 0
+                && handle != 0;
+
+            found.then(|| NCryptKey::new_cert_owned(handle, self.clone()))
         }
     }
 
