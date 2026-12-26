@@ -161,11 +161,14 @@ mod server {
 fn test_client_server() {
     let (tx, rx) = std::sync::mpsc::channel();
 
-    std::thread::spawn(move || {
+    let server = std::thread::spawn(move || {
         server::run_server(tx).expect("server test failed");
     });
 
+    // The channel is closed without a message if the server fails to start; join() reports it below.
     if let Ok(port) = rx.recv() {
         client::run_client(port).expect("client test failed");
     }
+
+    server.join().expect("server thread panicked");
 }
